@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 
 from awb_ccm_sync import (
     AWBSyncModel,
@@ -140,3 +141,31 @@ def test_public_spectral_simulation_improves_holdout_illuminants() -> None:
     assert report.chroma_rmse_synced < report.chroma_rmse_awb_only * 0.5
     assert report.color_rmse_synced < report.color_rmse_awb_only * 0.5
     assert report.max_condition_number < 50.0
+    assert report.ccm_loss == "hybrid"
+    assert report.ccm_refinement.final_loss < report.ccm_refinement.initial_loss
+    assert report.color_rmse_synced < report.color_rmse_coefficient * 0.95
+    assert report.color_angle_mean_deg_synced < report.color_angle_mean_deg_coefficient * 0.8
+    assert report.color_angle_p95_deg_synced < report.color_angle_p95_deg_coefficient * 0.6
+    assert len(report.per_illuminant) == 8
+    assert len(report.per_patch_angle_mean_deg_synced) == 24
+    assert report.to_dict()["ccm_refinement"]["angular_weight"] == 1.0
+
+
+@pytest.mark.parametrize("loss", ["coefficient", "rgb", "angular", "hybrid"])
+def test_synthetic_training_supports_all_ccm_loss_modes(loss) -> None:
+    report = run_synthetic_simulation(noise_std=0.001, seed=11, ccm_loss=loss)
+    assert report.ccm_loss == loss
+    assert report.color_rmse_synced < 0.01
+    if loss == "coefficient":
+        assert report.ccm_refinement is None
+        assert report.color_rmse_synced == report.color_rmse_coefficient
+        assert report.color_angle_mean_deg_synced == report.color_angle_mean_deg_coefficient
+    else:
+        assert report.ccm_refinement is not None
+
+
+def test_public_spectral_pure_angular_loss_keeps_rgb_tradeoff_visible() -> None:
+    report = run_spectral_simulation(ccm_loss="angular", seed=13)
+    assert report.color_angle_mean_deg_synced < report.color_angle_mean_deg_coefficient * 0.7
+    assert report.color_rmse_synced > report.color_rmse_coefficient
+    assert report.ccm_refinement.rgb_weight == 0

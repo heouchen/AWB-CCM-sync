@@ -59,6 +59,17 @@ python3 scripts/run_spectral_simulation.py
 python3 scripts/run_spectral_simulation.py --noise-std 0.0005 --l2 1e-6 --awb-degree 2 --ccm-degree 2
 ```
 
+默认 `--ccm-loss hybrid`：最小二乘初始化后，联合优化最终同步输出的弧度角度平方和全局相对 RGB 平方误差，权重均为 1。可对照：
+
+```bash
+python3 scripts/run_spectral_simulation.py --ccm-loss coefficient
+python3 scripts/run_spectral_simulation.py --ccm-loss rgb
+python3 scripts/run_spectral_simulation.py --ccm-loss angular
+python3 scripts/run_spectral_simulation.py --ccm-loss hybrid --ccm-rgb-weight 1.0
+```
+
+四种模式共享数据拆分、模型阶数和最小二乘初始化。后三种在最终输出层微调，`--ccm-rgb-weight` 调整 RGB 项权重。训练接口说明见 [angular_loss_training.md](angular_loss_training.md)。
+
 输出指标包括：
 
 - `awb_naive_mean_error`：直接把主摄白点当副摄白点的平均误差。
@@ -66,6 +77,22 @@ python3 scripts/run_spectral_simulation.py --noise-std 0.0005 --l2 1e-6 --awb-de
 - `chroma_rmse_*`：G 归一化色度 RMSE。
 - `color_rmse_*`：在 G 归一化输入上通过 AWB/CCM 后的相对 RGB RMSE。
 - `max_condition_number`：验证集中 `M * AWB2` 的最大条件数。
+- `awb_sync_mean_angle_deg` / `awb_sync_p95_angle_deg`：完整 `[r/g,1,b/g]` 白点向量的角度误差。
+- `color_angle_mean_deg_synced` / `color_angle_p95_deg_synced` / `color_angle_max_deg_synced`：同步后最终线性 RGB 的夹角误差。
+- `color_rmse_coefficient` / `color_angle_*_coefficient`：本次训练的原始系数最小二乘模型在同一验证集上的结果。
+- `ccm_loss` / `ccm_refinement`：训练模式和微调报告，后者仅使用训练集；系数模式为 `null`。
+- `per_illuminant`：逐光源基线与微调 RGB/角度误差、灰块角度；`per_patch_angle_mean_deg_synced`：逐色块平均角度。
+
+默认参数、seed=13 的验证结果（2026-12-06，colour-science 0.4.7）：
+
+| 方案 | 平均角度 ° | 角度 P95 ° | 相对 RGB RMSE |
+| --- | ---: | ---: | ---: |
+| 系数最小二乘 | 7.0811 | 21.1393 | 0.17780 |
+| 最终输出纯角度 | 4.3672 | 9.2341 | 0.21835 |
+| 最终输出 RGB | 5.5184 | 13.0806 | 0.15592 |
+| 最终输出角度 + RGB | 5.0133 | 10.6219 | 0.16323 |
+
+联合损失兼顾角度与 RGB，纯角度方案的 RGB 幅度误差会增大。默认联合方案的 FL10 RGB RMSE 从 0.13619 升到 0.16470，因此逐光源报告必须和全局均值一起检查。真实项目应在训练集内部按光源/采集批次分组选择权重，最后评估独立测试集。
 
 ## 当前限制
 
@@ -73,3 +100,4 @@ python3 scripts/run_spectral_simulation.py --noise-std 0.0005 --l2 1e-6 --awb-de
 - 只模拟理想兰伯特反射，没有镜头 shading、flare、IR 泄漏、传感器串扰、噪声模型、压缩或 ISP 非线性。
 - 当前只使用两台公开 DSLR 相机响应模拟主副摄差异，不能代表具体手机摄像头。
 - 只验证色卡和灰块，不覆盖真实场景的空间结构、混合光、局部光照和切摄时序。
+- 角度按线性输出计算，允许 CCM 后的负通道，不包含色域裁剪或 tone mapping；RGB 夹角不等于感知色差。

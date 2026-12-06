@@ -4,6 +4,7 @@
 
 详细的数据构建、训练规范、验证指标和工程风险见 [algorithm_details.md](docs/algorithm_details.md)。
 训练数据字段约定见 [data_schema.md](docs/data_schema.md)。
+角度与 RGB 联合损失的训练接口、权重定义和验证结果见 [angular_loss_training.md](docs/angular_loss_training.md)。
 
 ## 当前项目形态
 
@@ -11,7 +12,13 @@
 
 - 算法说明：本文和 `docs/algorithm_details.md`。
 - 数据契约：`docs/data_schema.md`，定义灰块、色卡和导出参数的字段约定。
-- 参考实现：`src/awb_ccm_sync`，覆盖 AWB 多项式映射、单光源 CCM 矩阵拟合、白点条件化 CCM sync 和运行时 `CCM2` 求解。
+- 参考实现：`src/awb_ccm_sync`，覆盖 AWB 多项式映射、单光源 CCM 矩阵拟合、白点条件化 CCM sync、最终输出联合损失微调和运行时 `CCM2` 求解。
+
+安装依赖（SciPy 用于离线微调）：
+
+```bash
+python3 -m pip install -e ".[dev]"
+```
 
 快速验证：
 
@@ -31,6 +38,8 @@ python3 scripts/run_simulation.py
 python3 scripts/run_spectral_simulation.py
 ```
 
+两条仿真通路默认先做最小二乘初始化，再使用最终同步输出的角度平方与全局相对 RGB 平方误差微调 CCM 曲面。用 `--ccm-loss coefficient` 可复现原始训练；`rgb`、`angular`、`hybrid` 可用于同一输出层的损失对照。
+
 最小调用示例：
 
 ```python
@@ -41,6 +50,7 @@ from awb_ccm_sync import (
     CCMSyncModel,
     awb_matrix_from_white_point,
     fit_local_ccm_matrix,
+    refine_ccm_model,
     sync_runtime,
 )
 
@@ -52,6 +62,21 @@ local_m = fit_local_ccm_matrix(main_patch_rgb, sub_patch_rgb, l2=1e-6)
 
 # local_matrices: shape (n_illuminants, 3, 3), aligned with sub_white_points.
 ccm_model = CCMSyncModel.fit(sub_white_points, local_matrices, degree=2, l2=1e-6)
+
+# train_main_rgb/train_sub_rgb: shape (n_illuminants, n_patches, 3).
+# training_main_ccm: shape (3, 3) or (n_illuminants, 3, 3).
+refinement = refine_ccm_model(
+    ccm_model,
+    main_white_points,
+    train_main_rgb,
+    train_sub_rgb,
+    awb_model,
+    training_main_ccm,
+    angular_weight=1.0,
+    rgb_weight=1.0,
+    l2=1e-6,
+)
+ccm_model = refinement.model
 
 result = sync_runtime(
     main_white_point=np.array([1.25, 0.82]),
@@ -275,6 +300,7 @@ w_{13}
 
 1. 每个光源单独拟合局部矩阵 `M_j`。
 2. 再拟合 `M_j` 的各个矩阵系数随副摄白点 `p_2` 的变化关系。
+3. 以该结果初始化，联合微调六个系数曲面，使主副摄最终同步输出的角度与 RGB 误差同时减小。
 
 定义运行时矩阵：
 
@@ -424,3 +450,4 @@ flowchart LR
 - 本文：算法主线、核心公式和运行时链路。
 - [algorithm_details.md](docs/algorithm_details.md)：数据构建、训练目标、验证指标、fallback 和风险细节。
 - [data_schema.md](docs/data_schema.md)：训练输入、中间量和模型导出的字段约定。
+- [angular_loss_training.md](docs/angular_loss_training.md)：最终输出联合损失、微调接口与验证边界。

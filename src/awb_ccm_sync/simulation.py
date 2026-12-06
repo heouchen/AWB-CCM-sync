@@ -3,10 +3,16 @@ from __future__ import annotations
 import argparse
 import json
 from dataclasses import asdict, dataclass
+from typing import Any
 
 import numpy as np
 
-from .metrics import relative_rgb_rmse, white_point_error
+from .metrics import (
+    relative_rgb_rmse,
+    rgb_angular_error,
+    white_point_angular_error,
+    white_point_error,
+)
 from .models import (
     AWBSyncModel,
     CCMSyncModel,
@@ -14,6 +20,7 @@ from .models import (
     fit_local_ccm_matrix,
     sync_runtime,
 )
+from .training import CCM_LOSSES, CCMRefinementReport, _loss_weights, refine_ccm_model
 
 
 @dataclass(frozen=True)
@@ -43,8 +50,18 @@ class SimulationReport:
     color_rmse_synced: float
     color_improvement_vs_awb_only: float
     max_condition_number: float
+    ccm_loss: str
+    ccm_refinement: CCMRefinementReport | None
+    awb_sync_mean_angle_deg: float
+    awb_sync_p95_angle_deg: float
+    color_rmse_coefficient: float
+    color_angle_mean_deg_coefficient: float
+    color_angle_p95_deg_coefficient: float
+    color_angle_mean_deg_synced: float
+    color_angle_p95_deg_synced: float
+    color_angle_max_deg_synced: float
 
-    def to_dict(self) -> dict[str, float | int]:
+    def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
 
@@ -180,7 +197,10 @@ def run_synthetic_simulation(
     noise_std: float = 0.001,
     seed: int = 7,
     l2: float = 1e-8,
+    ccm_loss: str = "hybrid",
+    ccm_rgb_weight: float = 1.0,
 ) -> SimulationReport:
+    angular_weight, rgb_weight = _loss_weights(ccm_loss)
     dataset = generate_synthetic_dataset(noise_std=noise_std, seed=seed)
     awb_model = AWBSyncModel.fit(
         dataset.train_main_white_points,
@@ -200,9 +220,26 @@ def run_synthetic_simulation(
         degree=2,
         l2=l2,
     )
+    coefficient_model = ccm_model
+    refinement_report = None
+    if ccm_loss != "coefficient":
+        refinement = refine_ccm_model(
+            ccm_model,
+            dataset.train_main_white_points,
+            dataset.train_main_rgb,
+            dataset.train_sub_rgb,
+            awb_model,
+            dataset.main_ccm,
+            angular_weight=angular_weight,
+            rgb_weight=rgb_weight * ccm_rgb_weight,
+            l2=l2,
+        )
+        ccm_model = refinement.model
+        refinement_report = refinement.report
 
     predicted_sub_wp = awb_model.predict(dataset.validation_main_white_points, clip=True)
     awb_errors = white_point_error(predicted_sub_wp, dataset.validation_sub_white_points)
+    awb_angles = white_point_angular_error(predicted_sub_wp, dataset.validation_sub_white_points)
     naive_awb_errors = white_point_error(
         dataset.validation_main_white_points,
         dataset.validation_sub_white_points,
@@ -212,6 +249,7 @@ def run_synthetic_simulation(
     no_sync_outputs = []
     awb_only_outputs = []
     synced_outputs = []
+    coefficient_outputs = []
     condition_numbers = []
 
     for idx, main_wp in enumerate(dataset.validation_main_white_points):
@@ -233,11 +271,28 @@ def run_synthetic_simulation(
         no_sync_outputs.append(sub_rgb @ main_awb @ dataset.main_ccm)
         awb_only_outputs.append(sub_rgb @ result.sub_awb @ dataset.main_ccm)
         synced_outputs.append(sub_rgb @ result.sub_awb @ result.sub_ccm)
+        if ccm_model is coefficient_model:
+            coefficient_outputs.append(synced_outputs[-1])
+        else:
+            baseline = sync_runtime(
+                main_wp,
+                main_awb,
+                dataset.main_ccm,
+                awb_model,
+                coefficient_model,
+                clip=True,
+                cond_max=1e6,
+                regularization=1e-8,
+            )
+            coefficient_outputs.append(sub_rgb @ baseline.sub_awb @ baseline.sub_ccm)
 
     main_stack = np.vstack(main_outputs)
     no_sync_stack = np.vstack(no_sync_outputs)
     awb_only_stack = np.vstack(awb_only_outputs)
     synced_stack = np.vstack(synced_outputs)
+    coefficient_stack = np.vstack(coefficient_outputs)
+    synced_angles = rgb_angular_error(synced_stack, main_stack)
+    coefficient_angles = rgb_angular_error(coefficient_stack, main_stack)
     color_rmse_awb_only = relative_rgb_rmse(awb_only_stack, main_stack)
     color_rmse_synced = relative_rgb_rmse(synced_stack, main_stack)
 
@@ -254,6 +309,16 @@ def run_synthetic_simulation(
         color_rmse_synced=color_rmse_synced,
         color_improvement_vs_awb_only=float(color_rmse_awb_only / max(color_rmse_synced, 1e-12)),
         max_condition_number=float(np.max(condition_numbers)),
+        ccm_loss=ccm_loss,
+        ccm_refinement=refinement_report,
+        awb_sync_mean_angle_deg=float(awb_angles.mean()),
+        awb_sync_p95_angle_deg=float(np.percentile(awb_angles, 95)),
+        color_rmse_coefficient=relative_rgb_rmse(coefficient_stack, main_stack),
+        color_angle_mean_deg_coefficient=float(coefficient_angles.mean()),
+        color_angle_p95_deg_coefficient=float(np.percentile(coefficient_angles, 95)),
+        color_angle_mean_deg_synced=float(synced_angles.mean()),
+        color_angle_p95_deg_synced=float(np.percentile(synced_angles, 95)),
+        color_angle_max_deg_synced=float(synced_angles.max()),
     )
 
 
@@ -262,8 +327,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--noise-std", type=float, default=0.001)
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--l2", type=float, default=1e-8)
+    parser.add_argument("--ccm-loss", choices=CCM_LOSSES, default="hybrid")
+    parser.add_argument("--ccm-rgb-weight", type=float, default=1.0)
     args = parser.parse_args(argv)
-    report = run_synthetic_simulation(noise_std=args.noise_std, seed=args.seed, l2=args.l2)
+    report = run_synthetic_simulation(
+        noise_std=args.noise_std,
+        seed=args.seed,
+        l2=args.l2,
+        ccm_loss=args.ccm_loss,
+        ccm_rgb_weight=args.ccm_rgb_weight,
+    )
     print(json.dumps(report.to_dict(), indent=2, sort_keys=True))
     return 0
 

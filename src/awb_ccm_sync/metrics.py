@@ -5,6 +5,58 @@ import numpy as np
 from .models import normalize_rgb
 
 
+def _angular_residual(predicted_rgb: np.ndarray, target_rgb: np.ndarray) -> np.ndarray:
+    """Return residual vectors whose norms equal RGB angles in radians."""
+    pred = np.asarray(predicted_rgb, dtype=float)
+    tgt = np.asarray(target_rgb, dtype=float)
+    if pred.shape != tgt.shape or pred.ndim < 1 or pred.shape[-1] != 3:
+        raise ValueError("predicted_rgb and target_rgb must have matching (..., 3) shapes.")
+    if not np.all(np.isfinite(pred)) or not np.all(np.isfinite(tgt)):
+        raise ValueError("RGB vectors must be finite.")
+    # Scale first so finite, nonzero vectors retain their direction even at
+    # very small/large exposure levels, without norm underflow or overflow.
+    pred_scale = np.max(np.abs(pred), axis=-1, keepdims=True)
+    tgt_scale = np.max(np.abs(tgt), axis=-1, keepdims=True)
+    if np.any(pred_scale == 0) or np.any(tgt_scale == 0):
+        raise ValueError("RGB vectors must have non-zero energy for angular error.")
+    pred_scaled, tgt_scaled = pred / pred_scale, tgt / tgt_scale
+    pred_unit = pred_scaled / np.linalg.norm(pred_scaled, axis=-1, keepdims=True)
+    tgt_unit = tgt_scaled / np.linalg.norm(tgt_scaled, axis=-1, keepdims=True)
+    delta = pred_unit - tgt_unit
+    chord = np.linalg.norm(delta, axis=-1, keepdims=True)
+    angle = 2.0 * np.arctan2(
+        chord, np.linalg.norm(pred_unit + tgt_unit, axis=-1, keepdims=True)
+    )
+    # This ratio approaches 1 at an exact match, avoiding arccos' singular derivative.
+    scale = np.divide(angle, chord, out=np.ones_like(angle), where=chord > 1e-12)
+    return delta * scale
+
+
+def rgb_angular_error(
+    predicted_rgb: np.ndarray,
+    target_rgb: np.ndarray,
+    *,
+    degrees: bool = True,
+) -> np.ndarray:
+    """Measure (..., 3) RGB direction errors, allowing signed linear RGB.
+
+    Zero vectors have no direction and are rejected. Positive exposure scaling
+    does not change the angle. Degrees are used for reports; training uses radians.
+    """
+    angle = np.linalg.norm(_angular_residual(predicted_rgb, target_rgb), axis=-1)
+    return np.degrees(angle) if degrees else angle
+
+
+def white_point_angular_error(predicted: np.ndarray, target: np.ndarray) -> np.ndarray:
+    pred = np.asarray(predicted, dtype=float)
+    tgt = np.asarray(target, dtype=float)
+    if pred.shape != tgt.shape or pred.ndim < 1 or pred.shape[-1] != 2:
+        raise ValueError("predicted and target must have matching (..., 2) shapes.")
+    pred_rgb = np.stack([pred[..., 0], np.ones(pred.shape[:-1]), pred[..., 1]], axis=-1)
+    tgt_rgb = np.stack([tgt[..., 0], np.ones(tgt.shape[:-1]), tgt[..., 1]], axis=-1)
+    return rgb_angular_error(pred_rgb, tgt_rgb)
+
+
 def white_point_error(predicted: np.ndarray, target: np.ndarray) -> np.ndarray:
     pred = np.asarray(predicted, dtype=float)
     tgt = np.asarray(target, dtype=float)

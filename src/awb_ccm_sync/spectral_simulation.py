@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 from dataclasses import asdict, dataclass
+from typing import Any
 
 import numpy as np
 
@@ -16,7 +17,13 @@ except ImportError as exc:  # pragma: no cover - exercised only without optional
 
 from colour import SpectralShape
 
-from .metrics import normalized_rgb_rmse, relative_rgb_rmse, white_point_error
+from .metrics import (
+    normalized_rgb_rmse,
+    relative_rgb_rmse,
+    rgb_angular_error,
+    white_point_angular_error,
+    white_point_error,
+)
 from .models import (
     AWBSyncModel,
     CCMSyncModel,
@@ -25,6 +32,7 @@ from .models import (
     normalize_rgb,
     sync_runtime,
 )
+from .training import CCM_LOSSES, CCMRefinementReport, _loss_weights, refine_ccm_model
 
 COLORCHECKER_NAME = "BabelColor Average"
 MAIN_CAMERA_NAME = "Nikon 5100 (NPL)"
@@ -87,8 +95,20 @@ class SpectralSimulationReport:
     color_rmse_synced: float
     color_improvement_vs_awb_only: float
     max_condition_number: float
+    ccm_loss: str
+    ccm_refinement: CCMRefinementReport | None
+    awb_sync_mean_angle_deg: float
+    awb_sync_p95_angle_deg: float
+    color_rmse_coefficient: float
+    color_angle_mean_deg_coefficient: float
+    color_angle_p95_deg_coefficient: float
+    color_angle_mean_deg_synced: float
+    color_angle_p95_deg_synced: float
+    color_angle_max_deg_synced: float
+    per_illuminant: list[dict[str, float | str]]
+    per_patch_angle_mean_deg_synced: dict[str, float]
 
-    def to_dict(self) -> dict[str, float | int | str]:
+    def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
 
@@ -255,7 +275,10 @@ def run_spectral_simulation(
     l2: float = 1e-6,
     awb_degree: int = 2,
     ccm_degree: int = 2,
+    ccm_loss: str = "hybrid",
+    ccm_rgb_weight: float = 1.0,
 ) -> SpectralSimulationReport:
+    angular_weight, rgb_weight = _loss_weights(ccm_loss)
     dataset = generate_spectral_dataset(noise_std=noise_std, seed=seed)
     awb_model = AWBSyncModel.fit(
         dataset.train_main_white_points,
@@ -275,9 +298,26 @@ def run_spectral_simulation(
         degree=ccm_degree,
         l2=l2,
     )
+    coefficient_model = ccm_model
+    refinement_report = None
+    if ccm_loss != "coefficient":
+        refinement = refine_ccm_model(
+            ccm_model,
+            dataset.train_main_white_points,
+            dataset.train_main_rgb,
+            dataset.train_sub_rgb,
+            awb_model,
+            dataset.main_ccm,
+            angular_weight=angular_weight,
+            rgb_weight=rgb_weight * ccm_rgb_weight,
+            l2=l2,
+        )
+        ccm_model = refinement.model
+        refinement_report = refinement.report
 
     predicted_sub_wp = awb_model.predict(dataset.validation_main_white_points, clip=True)
     awb_errors = white_point_error(predicted_sub_wp, dataset.validation_sub_white_points)
+    awb_angles = white_point_angular_error(predicted_sub_wp, dataset.validation_sub_white_points)
     naive_awb_errors = white_point_error(
         dataset.validation_main_white_points,
         dataset.validation_sub_white_points,
@@ -287,7 +327,9 @@ def run_spectral_simulation(
     no_sync_outputs = []
     awb_only_outputs = []
     synced_outputs = []
+    coefficient_outputs = []
     condition_numbers = []
+    per_illuminant = []
 
     for idx, main_wp in enumerate(dataset.validation_main_white_points):
         main_awb = awb_matrix_from_white_point(main_wp)
@@ -304,15 +346,52 @@ def run_spectral_simulation(
         condition_numbers.append(float(np.linalg.cond(result.normalized_mapping @ result.sub_awb)))
         main_rgb = normalize_rgb(dataset.validation_main_rgb[idx])
         sub_rgb = normalize_rgb(dataset.validation_sub_rgb[idx])
-        main_outputs.append(main_rgb @ main_awb @ dataset.main_ccm)
+        main_output = main_rgb @ main_awb @ dataset.main_ccm
+        synced_output = sub_rgb @ result.sub_awb @ result.sub_ccm
+        if ccm_model is coefficient_model:
+            coefficient_output = synced_output
+        else:
+            baseline = sync_runtime(
+                main_wp,
+                main_awb,
+                dataset.main_ccm,
+                awb_model,
+                coefficient_model,
+                clip=True,
+                cond_max=1e6,
+                regularization=1e-6,
+            )
+            coefficient_output = sub_rgb @ baseline.sub_awb @ baseline.sub_ccm
+        angles = rgb_angular_error(synced_output, main_output)
+        baseline_angles = rgb_angular_error(coefficient_output, main_output)
+        per_illuminant.append(
+            {
+                "illuminant": dataset.validation_illuminants[idx],
+                "color_rmse_coefficient": relative_rgb_rmse(coefficient_output, main_output),
+                "color_rmse_synced": relative_rgb_rmse(synced_output, main_output),
+                "color_angle_mean_deg_coefficient": float(baseline_angles.mean()),
+                "color_angle_mean_deg_synced": float(angles.mean()),
+                "color_angle_p95_deg_synced": float(np.percentile(angles, 95)),
+                "color_angle_max_deg_synced": float(angles.max()),
+                "grey_angle_deg_synced": float(angles[dataset.patch_names.index(GREY_PATCH_NAME)]),
+            }
+        )
+        main_outputs.append(main_output)
         no_sync_outputs.append(sub_rgb @ main_awb @ dataset.main_ccm)
         awb_only_outputs.append(sub_rgb @ result.sub_awb @ dataset.main_ccm)
-        synced_outputs.append(sub_rgb @ result.sub_awb @ result.sub_ccm)
+        synced_outputs.append(synced_output)
+        coefficient_outputs.append(coefficient_output)
 
     main_stack = np.vstack(main_outputs)
     no_sync_stack = np.vstack(no_sync_outputs)
     awb_only_stack = np.vstack(awb_only_outputs)
     synced_stack = np.vstack(synced_outputs)
+    coefficient_stack = np.vstack(coefficient_outputs)
+    synced_angles = rgb_angular_error(synced_stack, main_stack)
+    coefficient_angles = rgb_angular_error(coefficient_stack, main_stack)
+    patch_angles = synced_angles.reshape(
+        len(dataset.validation_illuminants), len(dataset.patch_names)
+    ).mean(axis=0)
     color_rmse_awb_only = relative_rgb_rmse(awb_only_stack, main_stack)
     color_rmse_synced = relative_rgb_rmse(synced_stack, main_stack)
 
@@ -338,6 +417,20 @@ def run_spectral_simulation(
         color_rmse_synced=color_rmse_synced,
         color_improvement_vs_awb_only=float(color_rmse_awb_only / max(color_rmse_synced, 1e-12)),
         max_condition_number=float(np.max(condition_numbers)),
+        ccm_loss=ccm_loss,
+        ccm_refinement=refinement_report,
+        awb_sync_mean_angle_deg=float(awb_angles.mean()),
+        awb_sync_p95_angle_deg=float(np.percentile(awb_angles, 95)),
+        color_rmse_coefficient=relative_rgb_rmse(coefficient_stack, main_stack),
+        color_angle_mean_deg_coefficient=float(coefficient_angles.mean()),
+        color_angle_p95_deg_coefficient=float(np.percentile(coefficient_angles, 95)),
+        color_angle_mean_deg_synced=float(synced_angles.mean()),
+        color_angle_p95_deg_synced=float(np.percentile(synced_angles, 95)),
+        color_angle_max_deg_synced=float(synced_angles.max()),
+        per_illuminant=per_illuminant,
+        per_patch_angle_mean_deg_synced={
+            name: float(angle) for name, angle in zip(dataset.patch_names, patch_angles)
+        },
     )
 
 
@@ -348,6 +441,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--l2", type=float, default=1e-6)
     parser.add_argument("--awb-degree", type=int, default=2)
     parser.add_argument("--ccm-degree", type=int, default=2)
+    parser.add_argument("--ccm-loss", choices=CCM_LOSSES, default="hybrid")
+    parser.add_argument("--ccm-rgb-weight", type=float, default=1.0)
     args = parser.parse_args(argv)
     report = run_spectral_simulation(
         noise_std=args.noise_std,
@@ -355,6 +450,8 @@ def main(argv: list[str] | None = None) -> int:
         l2=args.l2,
         awb_degree=args.awb_degree,
         ccm_degree=args.ccm_degree,
+        ccm_loss=args.ccm_loss,
+        ccm_rgb_weight=args.ccm_rgb_weight,
     )
     print(json.dumps(report.to_dict(), indent=2, sort_keys=True))
     return 0

@@ -46,6 +46,19 @@ sub_patch  = (sub_patch.r  / sub_patch.g,  1, sub_patch.b  / sub_patch.g)
 
 每个 `illuminant_id` 先拟合一个局部 `M_j`，再使用 `{sub_white_point_j, M_j}` 拟合白点条件化的 `M(p2)`。
 
+最终输出微调还需要保留按光源配对的色块和对应主摄颜色链路：
+
+| 接口参数 | 形状 | 说明 |
+| --- | --- | --- |
+| `main_white_points` | `(n_illuminants, 2)` | 主摄灰块白点，顺序与色块光源轴一致。 |
+| `main_rgb` / `sub_rgb` | `(n_illuminants, n_patches, 3)` | 主副摄同光源、同色块的线性 RGB；接口内部按 G 归一化。 |
+| `main_ccm` | `(3,3)` 或 `(n_illuminants,3,3)` | 全局共享或逐光源的主摄 CCM。 |
+| `main_awb` | `(3,3)` 或 `(n_illuminants,3,3)` | 可选的实际主摄 AWB；省略时由主摄白点推导。 |
+| `sample_weight` | `(n_illuminants,)` | 可选光源权重，默认 1。 |
+| `patch_weight` | `(n_patches,)` 或 `(n_illuminants,n_patches)` | 可选色块权重，各光源内部归一化后与光源权重相乘。 |
+
+所有输入应为有限值，RGB 的 G 通道必须为正。零权重可排除有效形状中的色块或光源；缺失/无效 ROI 应先清洗。微调不接收验证集；参数与权重定义见 [angular_loss_training.md](angular_loss_training.md)。
+
 ## 3. 模型导出建议
 
 导出参数至少应包含：
@@ -54,5 +67,6 @@ sub_patch  = (sub_patch.r  / sub_patch.g,  1, sub_patch.b  / sub_patch.g)
 - `ccm_sync`：`m11/m13/m21/m23/m31/m33` 六个系数面的多项式阶数、系数、输入范围。
 - `guards`：白点裁剪范围、`M * AWB2` 条件数阈值、正则化参数、fallback CCM。
 - `metadata`：训练光源列表、真实/虚拟数据权重、色卡版本、光谱版本、模组或三刺激值版本、导出时间和模型版本。
+- `training`：损失模式、角度/RGB 权重、L2、训练前后误差和目标值、最大条件数及优化状态，可由 `CCMRefinementReport.to_dict()` 保存。
 
-参考实现中的 `AWBSyncModel.to_dict()` 与 `CCMSyncModel.to_dict()` 可作为轻量 JSON 导出的基础格式。
+参考实现中的 `AWBSyncModel.to_dict()` 与 `CCMSyncModel.to_dict()` 可作为轻量 JSON 导出的基础格式；微调后的模型沿用该格式，训练报告单独保存。

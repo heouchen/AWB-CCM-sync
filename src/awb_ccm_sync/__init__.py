@@ -10,23 +10,30 @@ from .models import (
     solve_ccm2,
     sync_runtime,
 )
+from .metrics import rgb_angular_error, white_point_angular_error
 from .polynomial import Polynomial2D, polynomial_terms
 from .simulation import SimulationReport, run_synthetic_simulation
 from .spectral_simulation import SpectralSimulationReport, run_spectral_simulation
+from .training import CCMRefinementReport, CCMRefinementResult, refine_ccm_model
 
 __all__ = [
     "AWBSyncModel",
     "CCMSyncModel",
+    "CCMRefinementReport",
+    "CCMRefinementResult",
     "Polynomial2D",
     "SyncResult",
     "awb_matrix_from_white_point",
     "fit_local_ccm_matrix",
     "normalize_rgb",
     "polynomial_terms",
+    "refine_ccm_model",
+    "rgb_angular_error",
     "run_spectral_simulation",
     "run_synthetic_simulation",
     "solve_ccm2",
     "SimulationReport",
     "SpectralSimulationReport",
     "sync_runtime",
+    "white_point_angular_error",
 ]
