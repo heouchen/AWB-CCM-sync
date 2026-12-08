@@ -1,72 +1,69 @@
-# AWB/CCM Sync 数据契约
+# Calibration data and model contract
 
-本文定义参考实现期望的数据形态。工程落地时可以使用 CSV、Parquet、JSONL 或数据库表，但字段语义应保持一致。
+**English** | [简体中文](zh/data_schema.md) · [Documentation](README.md)
 
-## 1. 色块与灰块统计表
+## Paired capture records
 
-每行表示一个相机、一个光源、一个 ROI 的线性 RGB 统计值。
+One record represents one camera, illuminant capture, and gray or color ROI. CSV, Parquet, JSONL, or a database can store it; field semantics must be consistent.
 
-| 字段 | 类型 | 必填 | 说明 |
-| --- | --- | --- | --- |
-| `illuminant_id` | string | 是 | 单次光源采集的唯一 ID，主副摄同一光源必须一致。 |
-| `camera_id` | string | 是 | 相机 ID，例如 `main`、`sub` 或具体模组名。 |
-| `sample_type` | string | 是 | `grey` 或 `color_checker`。 |
-| `patch_id` | string | 是 | 灰块 ID 或 24 色卡块 ID。 |
-| `r` / `g` / `b` | float | 是 | 扣黑、线性化、LSC/通道顺序一致后的 RGB ROI 统计值。 |
-| `weight` | float | 否 | 样本权重；真实数据通常高于虚拟数据。 |
-| `source` | string | 否 | `real` 或 `virtual`。 |
-| `exposure_time_us` | float | 否 | 曝光时间，用于排查主副摄曝光比例和异常帧。 |
-| `analog_gain` / `digital_gain` | float | 否 | 增益信息，用于数据清洗。 |
-| `illuminant_label` | string | 否 | 例如 `A`、`TL84`、`D65`、`LED_mix`。 |
-| `cct` | float | 否 | 色温标签，不能替代光源唯一 ID。 |
-| `data_version` | string | 否 | 标定数据、色卡、光谱或 ISP 前处理版本。 |
-
-硬性约束：
-
-- `r/g/b` 必须来自扣黑后的线性域，且 `g > 0`。
-- 同一个 `illuminant_id` 下，主副摄应有同一组 `patch_id`。
-- AWB sync 至少需要灰块主副摄配对；CCM sync 需要每个光源下的 24 色卡主副摄配对。
-- 饱和、欠曝、反光、阴影、ROI 定位异常的数据应在进入训练前剔除。
-
-## 2. 训练中间量
-
-AWB sync 训练样本：
-
-```text
-main_white_point = (main_grey.r / main_grey.g, main_grey.b / main_grey.g)
-sub_white_point  = (sub_grey.r  / sub_grey.g,  sub_grey.b  / sub_grey.g)
-```
-
-CCM sync 单光源训练样本：
-
-```text
-main_patch = (main_patch.r / main_patch.g, 1, main_patch.b / main_patch.g)
-sub_patch  = (sub_patch.r  / sub_patch.g,  1, sub_patch.b  / sub_patch.g)
-```
-
-每个 `illuminant_id` 先拟合一个局部 `M_j`，再使用 `{sub_white_point_j, M_j}` 拟合白点条件化的 `M(p2)`。
-
-最终输出微调还需要保留按光源配对的色块和对应主摄颜色链路：
-
-| 接口参数 | 形状 | 说明 |
+| Field | Required | Meaning |
 | --- | --- | --- |
-| `main_white_points` | `(n_illuminants, 2)` | 主摄灰块白点，顺序与色块光源轴一致。 |
-| `main_rgb` / `sub_rgb` | `(n_illuminants, n_patches, 3)` | 主副摄同光源、同色块的线性 RGB；接口内部按 G 归一化。 |
-| `main_ccm` | `(3,3)` 或 `(n_illuminants,3,3)` | 全局共享或逐光源的主摄 CCM。 |
-| `main_awb` | `(3,3)` 或 `(n_illuminants,3,3)` | 可选的实际主摄 AWB；省略时由主摄白点推导。 |
-| `sample_weight` | `(n_illuminants,)` | 可选光源权重，默认 1。 |
-| `patch_weight` | `(n_patches,)` 或 `(n_illuminants,n_patches)` | 可选色块权重，各光源内部归一化后与光源权重相乘。 |
+| `illuminant_id` | Yes | Capture identity shared across paired cameras. |
+| `camera_id` | Yes | Primary/secondary camera or module identity. |
+| `sample_type` | Yes | `grey` or `color_checker`. |
+| `patch_id` | Yes | Stable ROI/patch identity shared across cameras. |
+| `r`, `g`, `b` | Yes | Black-corrected, linear RGB statistics with consistent preprocessing. |
+| `weight` | No | Optional calibration weight. |
+| `source` | No | `real` or `virtual`. |
+| `exposure_time_us` | No | Exposure for scale alignment and diagnostics. |
+| `analog_gain`, `digital_gain` | No | Capture gain metadata. |
+| `illuminant_label`, `cct` | No | Descriptive light/CCT tags; not a substitute for capture identity. |
+| `data_version` | No | Dataset, spectral, preprocessing, or module version. |
 
-所有输入应为有限值，RGB 的 G 通道必须为正。零权重可排除有效形状中的色块或光源；缺失/无效 ROI 应先清洗。微调不接收验证集；参数与权重定义见 [angular_loss_training.md](angular_loss_training.md)。
+All values used for training must be finite, and G must be positive. Pair the same patch IDs under the same capture illuminant. Remove saturated, underexposed, reflective, shadowed, invalid, or missing ROIs before building arrays.
 
-## 3. 模型导出建议
+White points are `(gray.r / gray.g, gray.b / gray.g)`. Patch chroma is `[r/g,1,b/g]`. The implementation accepts linear patch RGB and performs G normalization internally.
 
-导出参数至少应包含：
+## Array interfaces
 
-- `awb_sync`：`f_grey_rg` 和 `f_grey_bg` 的多项式阶数、系数、输入范围。
-- `ccm_sync`：`m11/m13/m21/m23/m31/m33` 六个系数面的多项式阶数、系数、输入范围。
-- `guards`：白点裁剪范围、`M * AWB2` 条件数阈值、正则化参数、fallback CCM。
-- `metadata`：训练光源列表、真实/虚拟数据权重、色卡版本、光谱版本、模组或三刺激值版本、导出时间和模型版本。
-- `training`：损失模式、角度/RGB 权重、L2、训练前后误差和目标值、最大条件数及优化状态，可由 `CCMRefinementReport.to_dict()` 保存。
+Here `N` is illuminant count and `P` is patch count.
 
-参考实现中的 `AWBSyncModel.to_dict()` 与 `CCMSyncModel.to_dict()` 可作为轻量 JSON 导出的基础格式；微调后的模型沿用该格式，训练报告单独保存。
+| Argument | Shape | Meaning |
+| --- | --- | --- |
+| `main_white_points`, `sub_white_points` | `(N,2)` | Paired primary/secondary gray white points. |
+| `main_rgb`, `sub_rgb` | `(N,P,3)` | Paired linear RGB, with aligned illuminant and patch axes. |
+| `main_ccm` | `(3,3)` or `(N,3,3)` | Shared or illuminant-specific actual primary CCM. |
+| `main_awb` | `(3,3)` or `(N,3,3)` | Optional actual AWB; derived from white point if omitted. |
+| `sample_weight` | `(N,)` | Optional illuminant weights for matrix refinement. |
+| `patch_weight` | `(P,)` or `(N,P)` | Optional patch weights for matrix refinement. |
+
+`AWBSyncModel.fit` uses paired white points. `fit_local_ccm_matrix` takes one illuminant's `(P,3)` RGB arrays. `CCMSyncModel.fit` uses secondary white points and `(N,3,3)` local matrices.
+
+`refine_ccm_model` accepts illuminant/patch weights and retains the matrix model. `train_color_surfaces` consumes training arrays only and currently uses equal illuminant/patch contributions; it does not expose the matrix refinement weighting arguments. Neither API accepts external evaluation data for fitting.
+
+## Export formats
+
+| Model | Export | Restore |
+| --- | --- | --- |
+| AWB | Two polynomial payloads, each with degree, coefficients, and bounds. | `AWBSyncModel.from_dict()` |
+| Matrix sync | Six polynomial payloads: `m11`, `m13`, `m21`, `m23`, `m31`, `m33`. | `CCMSyncModel.from_dict()` |
+| Nonlinear sync | `model_type="conditional_color_surfaces"`, `version=1`, degrees, coefficients, centers/scales, and white-point bounds. | `ConditionalColorSyncModel.from_dict()` |
+
+Each model implements `to_dict()` for JSON-compatible export. Matrix refinement preserves the existing matrix payload. Nonlinear export is a distinct model type requiring a per-pixel color stage.
+
+An application export should associate model payloads with:
+
+- Training data, module, preprocessing, and software versions.
+- Training illuminants, patch identities, spectral sources, and exposure conventions.
+- Loss/weight settings and optimizer or internal cross-validation report.
+- Calibration ranges, runtime guards, and application fallback parameters.
+
+The default benchmark JSON includes protocol, metrics, training parameters, and optimizer information. Its English method labels are presentation data; stable `method` IDs and model keys are language-independent. `--language zh` changes labels only.
+
+## Runtime inputs
+
+The matrix API accepts one current primary white point and `(3,3)` primary AWB/CCM, returning secondary white point, AWB, mapping, and CCM.
+
+The nonlinear API additionally accepts secondary RGB `(...,3)` and returns synchronized linear output in the G-normalized convention. Uniform positive exposure scaling leaves normalized color unchanged. Preserve or recover brightness separately in an integration.
+
+See [system design](algorithm_details.md) for matrix direction and [nonlinear training](nonlinear_color_training.md) for a complete export/runtime example.

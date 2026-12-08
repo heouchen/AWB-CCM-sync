@@ -1,308 +1,89 @@
-# 跨模组 AWB/CCM 算法细节附录
+# Cross-camera color synchronization: system design
 
-本文是 [README.md](../README.md) 的细节附录，补充数据构建、训练目标、验证指标和工程风险。README 保留算法主线，本文保留落地时需要查阅的细节。
+**English** | [简体中文](zh/algorithm_details.md) · [Documentation](README.md)
 
-## 1. 数据构建
+## Objective and scope
 
-### 1.1 真实数据
+Align a secondary camera's color with the primary camera's current white balance and color correction. Different sensor responses and optical stacks produce different RGB values for the same scene; a common AWB gain alone does not align colored objects.
 
-真实数据用于锚定算法在实际模组和实际 ISP 链路下的表现。建议在灯箱中覆盖典型色温和光源类型，例如 A、U30、TL84、CWF、D50、D65、D75，以及项目关注的 LED 或混合光场景。
-字段约定见 [data_schema.md](data_schema.md)，实际存储格式可以是 CSV、Parquet、JSONL 或数据库表，但主副摄同一光源和同一色块必须能稳定配对。
+This repository is a Python calibration and evaluation reference. It provides a matrix path for AWB/CCM pipelines and a nonlinear path for pipelines with a per-pixel color processing stage. The nonlinear path has the lowest measured mean angular error in the current spectral comparison, while the cubic baseline has a lower P95.
 
-每个光源场景下建议采集：
+## Color conventions
 
-- 主摄和副摄 24 色卡 Raw 数据。
-- 主摄和副摄灰块 Raw 数据，可使用色卡中客观灰块，也可使用独立灰卡。
-- 每个 ROI 的线性 RGB 统计值。
-- 曝光时间、模拟增益、数字增益、色温标签、光源标签和数据版本。
+| Quantity | Convention |
+| --- | --- |
+| `x1`, `x2` | Primary/secondary linear RGB row vectors. |
+| `p1`, `p2` | Gray-patch white points `(r/g, b/g)`. |
+| `x̃` | Per-patch G-normalized RGB `[r/g, 1, b/g]`. |
+| `A1`, `A2` | AWB matrices, applied on the right. |
+| `C1`, `C2` | CCMs, applied after AWB. |
+| `M(p2)` | Primary-to-secondary mapping in G-normalized color space. |
 
-数据清洗建议：
+The output convention is `y = x @ AWB @ CCM`. For a white point `(u,v)`, `AWB = diag(1/u, 1, 1/v)`. Column-vector implementations must transpose both matrices and their order consistently.
 
-- 扣除黑电平并确认 Raw 响应线性。
-- 剔除饱和、欠曝、反光、阴影和异常 ROI。
-- 对 ROI 使用均值、截尾均值或中位数，降低噪声和坏点影响。
-- 确认主副摄数据经过一致的前处理模块，例如 BLC、LSC 和通道重排。
+Inputs must be black-level corrected, linear, finite, and have positive G. Align channel order and preprocessing such as lens shading correction between cameras. G normalization removes each sample's intensity scale; synchronization in this project does not replace exposure matching.
 
-### 1.2 虚拟数据
+## Shared white-point mapping
 
-虚拟数据用于扩展光源覆盖范围，缓解真实灯箱数据有限导致的插值和外推问题。
+Paired gray patches train `AWBSyncModel`: two bivariate polynomials predict secondary `r/g` and `b/g` from the primary white point. The degree-two basis is `[1,u,v,u²,uv,v²]`. The model exports coefficients and coordinate bounds and supports input range clipping.
 
-对光源 `l`、色块 `c`、模组 `i`、颜色通道 `q`，基于兰伯特反射模型计算相机响应：
+## Matrix path
 
-```math
-X_{i,c,l,q}
-=
-\int_{\lambda}
-E_l(\lambda)\,
-\rho_c(\lambda)\,
-S_{i,q}(\lambda)\,
-d\lambda
-```
-
-其中：
-
-- `E_l(lambda)`：光源光谱功率分布。
-- `rho_c(lambda)`：色卡反射率。
-- `S_{i,q}(lambda)`：模组 `i` 在通道 `q` 上的光谱响应，或由三刺激值标定得到的等效响应。
-- `X_{i,c,l,q}`：虚拟相机响应。
-
-如果只有三刺激值或等效响应标定结果，需要先转换为可用于虚拟数据生成的等效响应模型。虚拟数据不应完全替代真实数据，因为光谱响应误差、镜头杂散光、flare、IR 泄漏和 ISP 前处理差异都会影响真实成像。
-
-## 2. AWB Sync 训练
-
-灰块映射数据集为：
+1. Fit one local matrix `M_j` from paired color patches under each training illuminant.
+2. Fit six matrix coefficients as polynomial functions of the secondary white point.
+3. Refine them against final primary/secondary output using angular and relative RGB losses.
+4. At runtime, predict `p2`, construct `A2` and `M(p2)`, and solve for `C2`.
 
 ```math
-\mathcal{D}_{grey}
-=
-\left\{
-(u_{1,j},v_{1,j}) \rightarrow (u_{2,j},v_{2,j})
-\right\}_{j=1}^{N}
-```
-
-可使用二阶多项式基函数：
-
-```math
-\phi(u,v) =
-[1,\ u,\ v,\ u^2,\ uv,\ v^2]
-```
-
-分别拟合：
-
-```math
-f^{grey}_{rg}(u,v) = \theta_{rg}^{T}\phi(u,v)
-```
-
-```math
-f^{grey}_{bg}(u,v) = \theta_{bg}^{T}\phi(u,v)
-```
-
-训练目标：
-
-```math
-\min_{\theta}
-\sum_j
-\alpha_j
-\left(
-\theta^T \phi(u_{1,j}, v_{1,j}) - y_j
-\right)^2
-+ \lambda \|\theta\|_2^2
-```
-
-其中 `y_j` 分别为 `u_{2,j}` 或 `v_{2,j}`，`alpha_j` 为样本权重。真实灯箱数据通常设置更高权重，虚拟数据用于补充光源覆盖并约束趋势。
-
-## 3. CCM Sync 训练
-
-### 3.1 逐光源拟合局部矩阵
-
-对每个光源 `j`，使用 24 色卡数据拟合：
-
-```math
-\tilde{x}_{2,c,j} \approx \tilde{x}_{1,c,j} M_j
-```
-
-矩阵结构为：
-
-```math
-M_j =
+\widetilde{x}_2 \approx \widetilde{x}_1 M(p_2), \qquad
+M(p_2)=
 \begin{bmatrix}
-w_{11,j} & 0 & w_{13,j} \\
-w_{21,j} & 1 & w_{23,j} \\
-w_{31,j} & 0 & w_{33,j}
-\end{bmatrix}
+h_{11} & 0 & h_{13}\\
+h_{21} & 1 & h_{23}\\
+h_{31} & 0 & h_{33}
+\end{bmatrix}.
 ```
 
-该结构等价于分别拟合两个线性模型：
+The desired relationship is `x̃1 @ A1 @ C1 ≈ x̃2 @ A2 @ C2`, giving:
 
-```math
-\frac{r_{2,c,j}}{g_{2,c,j}}
-=
-w_{11,j}
-\frac{r_{1,c,j}}{g_{1,c,j}}
-+ w_{21,j}
-+ w_{31,j}
-\frac{b_{1,c,j}}{g_{1,c,j}}
+```python
+ccm2 = np.linalg.solve(mapping @ sub_awb, main_awb @ main_ccm)
 ```
 
-```math
-\frac{b_{2,c,j}}{g_{2,c,j}}
-=
-w_{13,j}
-\frac{r_{1,c,j}}{g_{1,c,j}}
-+ w_{23,j}
-+ w_{33,j}
-\frac{b_{1,c,j}}{g_{1,c,j}}
+`sync_runtime` uses model bounds and delegates condition-number checks, regularized solve, or supplied fallback CCM to `solve_ccm2`. The fixed middle column preserves G normalization. At a fixed illuminant, this structure expresses an affine chroma mapping; increasing white-point degree does not add per-color nonlinearity.
+
+The six degree-two CCM surfaces contain 36 coefficients. Shared degree-two AWB contributes another 12. The matrix structure illustration is available [here](../assets/ccm_sync_matrix_slice.png). See [matrix refinement](angular_loss_training.md) for the weighted objective.
+
+## Nonlinear path
+
+Two surfaces learn secondary-to-primary chroma directly, using both pixel chroma and predicted secondary white point. Their feature basis is a tensor product of standardized color and white-point polynomials.
+
+```text
+secondary chroma + predicted secondary white point
+    → conditional color surfaces
+    → [primary r/g, 1, primary b/g]
+    → current primary AWB and CCM
 ```
 
-### 3.2 拟合矩阵系数随白点变化
+`train_color_surfaces` selects degrees, L2, RGB weight, and optional model averaging inside training-illuminant folds. AWB and feature normalization are refit within each fold. Selected models are refit on all training data and merged into one coefficient array.
 
-对每个训练光源 `j`，得到 `{p_{2,j}, M_j}`。定义：
+`effective_coefficients()` collapses white-point dependence when the white point updates. `sync_color_runtime` evaluates color polynomials per pixel and applies the current primary AWB/CCM. This output cannot generally be represented by one global CCM. See [nonlinear training](nonlinear_color_training.md) for a runnable example and export contract.
 
-```math
-M(p_2) =
-\begin{bmatrix}
-h_{11}(p_2) & 0 & h_{13}(p_2) \\
-h_{21}(p_2) & 1 & h_{23}(p_2) \\
-h_{31}(p_2) & 0 & h_{33}(p_2)
-\end{bmatrix}
-```
+## Calibration and integration
 
-训练目标：
+1. Collect paired primary/secondary gray and color patches under representative illuminants. Record exposure, gains, preprocessing, and module versions.
+2. Remove saturation, underexposure, reflections, invalid ROIs, and mismatched pairs. Use the [data contract](data_schema.md).
+3. Reserve illuminants and capture batches for independent evaluation. Choose hyperparameters inside training data.
+4. Train the path your ISP can execute. Use actual primary AWB/CCM for each training condition.
+5. Evaluate mean, P95, maximum and per-illuminant errors; inspect gray, skin-tone, and saturated patches. Check RGB amplitude alongside angular error.
+6. Export models, training reports, versions, ranges, and application fallback settings. Verify quantization, frame alignment, and temporal stability on hardware.
 
-```math
-\min_{\Theta}
-\sum_j
-\beta_j
-\left\|
-M(p_{2,j}; \Theta) - M_j
-\right\|_F^2
-+ \lambda R(\Theta)
-```
+Public spectral responses can extend coverage but do not replace target-module data. Their forward model integrates illuminant SPD × reflectance × sensor sensitivity; see [spectral evaluation](public_spectral_simulation.md).
 
-其中 `beta_j` 为光源权重，`R(Theta)` 为正则项，用于限制多项式过拟合和边界振荡。
+## Operational limits
 
-### 3.3 最终输出的角度与 RGB 联合微调
+White point does not uniquely determine illumination spectrum. Narrow-band LEDs, mixed light, and similar-white-point spectra may require additional illumination features or independent branches. Scene confidence is an application-level decision.
 
-上述两步提供最小二乘初始化。`refine_ccm_model` 再用同一训练光源的配对色块联合微调六个曲面，条件白点由 AWB sync 预测，与运行时一致。主摄 AWB/CCM 可按光源传入实际矩阵。
+The matrix path offers explicit clipping and solve guards. The nonlinear model exports white-point bounds but does not silently clip color features; applications must validate calibration coverage and implement an appropriate fallback. High-degree extrapolation needs independent testing.
 
-```math
-\hat y_{2,c,j}=
-\tilde x_{2,c,j}A_{2,j}
-(M(\hat p_{2,j};\Theta)A_{2,j})^{-1}A_{1,j}C_{1,j},
-\qquad
-y_{1,c,j}=\tilde x_{1,c,j}A_{1,j}C_{1,j}.
-```
-
-训练损失由最终输出的 RGB 三维夹角平方、全局相对 RGB 平方误差和系数 L2 组成。角度采用弧度，RGB 项按训练目标的全局能量归一化，L2 不惩罚各曲面的常数项。默认角度/RGB 权重均为 1；权重和数据约定见 [angular_loss_training.md](angular_loss_training.md)。
-
-角度损失需要联合优化 R/G、B/G 对应的参数，不能独立施加到单个标量曲面或矩阵元素上。纯角度损失不约束 RGB 幅度，因此应同时观察 RGB RMSE、灰块和逐光源误差。
-
-微调使用 SciPy 迭代优化，保留矩阵第二列 `[0,1,0]^T`。训练中超出条件数阈值的试探参数被拒绝；初始化无效、优化未收敛、结果无效或训练目标变差时直接报错，便于保留并检查初始化模型。
-
-## 4. 推荐离线训练流程
-
-1. 清洗真实灯箱数据，得到每个光源下主副摄灰块和 24 色卡 RGB。
-2. 使用光源光谱、色卡反射率和模组光谱响应或等效三刺激值生成虚拟灰块与虚拟 24 色卡数据。
-3. 合并真实和虚拟数据，并设置样本权重。
-4. 用灰块数据训练 `f_grey_rg` 和 `f_grey_bg`。
-5. 对每个光源单独拟合 `M_j`。
-6. 用 `{p_{2,j}, M_j}` 训练 `h_ij(p_2)`。
-7. 用 `refine_ccm_model` 在训练色块上联合微调，使用预测白点和对应的主摄 AWB/CCM。
-8. 在训练集内部按光源或采集批次分组选择损失权重与正则参数。
-9. 在独立验证集上评估 AWB 误差、色卡误差和切摄一致性。
-10. 导出模型参数、训练范围、训练报告、版本信息和 fallback 参数。
-
-训练输出建议包含：
-
-- AWB sync 参数：`f_grey_rg`、`f_grey_bg` 的多项式系数。
-- CCM sync 参数：`h_11`、`h_13`、`h_21`、`h_23`、`h_31`、`h_33` 的系数。
-- 主摄白点有效范围和副摄白点有效范围。
-- 训练光源列表、色卡版本、光谱数据版本和模组响应/三刺激值版本。
-- 真实数据权重、虚拟数据权重、正则参数和多项式阶数。
-- 角度/RGB 损失权重、微调前后训练目标及误差、优化状态和训练最大条件数。
-- 运行时边界裁剪、矩阵条件数阈值和回退矩阵。
-- 与 [data_schema.md](data_schema.md) 对齐的数据版本和字段版本，便于复现实验和回滚模型。
-
-## 5. 质量评估
-
-仓库内提供了一个确定性的合成仿真入口，用于验证 AWB sync、CCM sync 和 `CCM2` 求解是否形成完整闭环：
-
-```bash
-python3 scripts/run_simulation.py
-```
-
-该仿真会生成训练光源、hold-out 验证光源和 24 个色块响应，默认使用联合损失微调，输出同步前后相对 RGB RMSE、白点/最终输出角度误差和 `M * AWB2` 最大条件数。`--ccm-loss coefficient` 可运行原始系数最小二乘基线。它不能替代真实灯箱和实景验证，但可以作为公式、代码和参数导出改动后的快速回归检查。
-
-仓库也提供了更接近真实物理链路的公开光谱数据仿真：
-
-```bash
-python3 scripts/run_spectral_simulation.py
-```
-
-该通路使用 `colour-science` 内置光谱数据，并按 `E(lambda) * rho(lambda) * S(lambda)` 积分生成虚拟相机 RGB。当前配置使用 51 个公开光源训练，保留 8 个光源做 hold-out 验证；主副摄分别使用 Nikon 5100 (NPL) 和 Sigma SDMerill (NPL) 光谱响应。该评估仍然是虚拟仿真，不包含镜头 shading、flare、IR 泄漏、真实 ISP 前处理、曝光时序和量化误差。
-
-### 5.1 AWB Sync 评估
-
-在独立验证光源上评估副摄白点预测误差：
-
-```math
-e_{awb}
-=
-\sqrt{
-(\hat{u}_2-u_2)^2
-+
-(\hat{v}_2-v_2)^2
-}
-```
-
-建议统计：
-
-- `r/g` 和 `b/g` 的平均误差、P95 误差和最大误差。
-- 主副摄灰块经过 AWB 后的残余色偏。
-- 预测和目标白点对应的完整 `[r/g,1,b/g]` 三维夹角均值与 P95。
-- 不同色温段、不同光源类型下的误差分布。
-- 真实数据验证误差和虚拟数据验证误差分别统计。
-
-### 5.2 CCM Sync 评估
-
-对验证集中的 24 色卡比较：
-
-```math
-x_1 A_1 C_1
-```
-
-与：
-
-```math
-x_2 A_2 C_2
-```
-
-之间的颜色差异。
-
-建议统计：
-
-- 24 色卡平均 `Delta E`、P95 `Delta E` 和最大 `Delta E`。
-- 肤色、蓝天、绿植、红色、黄色等关键色块单独误差。
-- 色相误差、饱和度误差和亮度误差。
-- 每个光源单独统计，而不是只看所有光源的全局平均值。
-- 最终线性 RGB 的三维角度均值、P95、最大值与相对 RGB RMSE，并与最小二乘初始化对照。RGB 夹角不能替代感知色差和亮度评估。
-- 切摄视频中的帧间颜色跳变量。
-
-### 5.3 工程验证
-
-量产前建议至少完成三类验证：
-
-- 灯箱 hold-out 验证：保留部分真实光源不参与训练，只用于测试。
-- 实景切摄验证：覆盖室内、室外、低照、逆光、混合光和 LED 场景。
-- 硬件下发验证：评估 AWB gain、CCM 定点化、矩阵范围限制和帧同步延迟造成的误差。
-
-## 6. 风险与回退策略
-
-### 6.1 白点不能完全代表光源
-
-不同光源可能在 `(r/g,b/g)` 空间中位置接近，但光谱分布不同。窄带 LED、混合光和荧光光源尤其容易产生同白点异光谱问题。此时只用白点作为 CCM sync 条件可能不足。
-
-可改进方向：
-
-- 引入 AWB 的多光源置信度或光源类别作为额外条件。
-- 对 LED、混合光建立独立分支或回退策略。
-- 使用更丰富的场景统计特征辅助判断光源。
-
-### 6.2 归一化映射不是完整 Raw 映射
-
-`M` 在 G 归一化色度域中拟合，主要描述色度关系，而不是完整亮度尺度关系。如果后续平台希望直接在完整 Raw 域解释 `M`，需要额外标定主副摄曝光比例或使用未归一化 RGB 数据重新建模。
-
-### 6.3 虚拟数据存在模型误差
-
-兰伯特模型假设表面为理想漫反射，且依赖准确的光源光谱、色卡反射率和模组响应。如果只使用三刺激值构建等效响应，虚拟数据的光谱细节会进一步受限。实际成像中的 flare、镜头 shading、IR 泄漏、传感器串扰和 ISP 前处理都会引入偏差。
-
-### 6.4 多项式外推风险
-
-多项式在训练范围外可能振荡或发散。运行时必须监控 `p_1` 和 `p_2` 是否落在训练有效范围内，并对极端色温、低照高噪和异常光源做保护。
-
-### 6.5 推荐回退
-
-- `p_1` 超出 AWB sync 范围：裁剪到训练边界或回退副摄独立 AWB。
-- `p_2` 超出 CCM sync 范围：裁剪到最近有效白点或回退标定 CCM。
-- `M * AWB2` 条件数过大：使用正则化逆或回退 CCM。
-- 主摄 AWB 不稳定：冻结副摄同步结果或降低同步权重。
+Match primary and secondary exposure/AWB/CCM effective frames and smooth updates where appropriate. Linear RGB angle is not perceptual color difference. Evaluate display-space color, brightness, gamut clipping, and switching video in the actual pipeline.

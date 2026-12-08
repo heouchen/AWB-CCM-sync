@@ -1,76 +1,61 @@
-# CCM 最终输出角度与 RGB 联合训练
+# Matrix refinement with angular and RGB losses
 
-`refine_ccm_model` 使用配对训练色块，联合微调白点条件化 CCM 的六个系数曲面。最小二乘提供初始化，离线优化使用 SciPy，微调结果仍是 `CCMSyncModel`，可以沿用现有参数导出和运行时求解。
+**English** | [简体中文](zh/angular_loss_training.md) · [Documentation](README.md)
 
-## 训练链路
+`refine_ccm_model` jointly refines six white-point-conditioned CCM coefficient surfaces using paired training patches. Least squares provides initialization; refinement preserves `CCMSyncModel`, matrix structure, and the existing runtime/export interfaces.
 
-先用灰块拟合 AWB，再拟合每个光源的局部 M 与六个系数曲面。微调使用 AWB 模型预测的副摄白点选择 M，并模拟主副摄最终同步输出：
+## Runtime-consistent target
+
+The AWB model predicts the secondary white point used to select M. Refinement simulates the final secondary chain:
 
 ```math
-\hat p_{2,j}=\operatorname{AWBSync}(p_{1,j}),
-\quad
-C_{2,j}=(M(\hat p_{2,j})A_{2,j})^{-1}A_{1,j}C_{1,j},
+\widehat{p}_{2,j}=\operatorname{AWBSync}(p_{1,j}),\quad
+C_{2,j}=(M(\widehat{p}_{2,j})A_{2,j})^{-1}A_{1,j}C_{1,j}.
 ```
 
 ```math
-\hat y_{2,c,j}=\tilde x_{2,c,j}A_{2,j}C_{2,j},
-\qquad
-y_{1,c,j}=\tilde x_{1,c,j}A_{1,j}C_{1,j}.
+\widehat{y}_{2,c,j}=\widetilde{x}_{2,c,j}A_{2,j}C_{2,j},\qquad
+y_{1,c,j}=\widetilde{x}_{1,c,j}A_{1,j}C_{1,j}.
 ```
 
-训练 RGB 内部按 G 归一化。`clip=True` 与 `sync_runtime` 默认裁剪行为一致：AWB 输入按 AWB 模型范围裁剪，M 的条件坐标按 CCM 模型范围裁剪，AWB2 使用 AWB 预测白点。实际主摄 AWB 可传入；省略时使用白点推导的对角矩阵。
+Inputs are normalized by G internally. Shared or per-illuminant actual primary AWB/CCM can be supplied. When AWB is omitted, it is derived from the primary white point.
 
-正常求解时 `A2 @ C2 = inv(M) @ A1 @ C1`，因此只改善 AWB 白点角度未必改善最终颜色。直接优化最终输出可以同时考虑 M 的逆映射和实际主摄颜色链路。
+With `clip=True`, AWB inputs use AWB bounds; M conditions use CCM bounds. Secondary AWB uses the predicted white point. For a normal solve, `A2 @ C2 = inv(M) @ A1 @ C1`, so improving AWB white-point angle alone need not improve final color.
 
-## 损失与权重
+## Objective and weighting
 
-RGB 夹角使用完整三维方向：
-
-```math
-\theta(a,b)=\arccos\frac{a\cdot b}{\|a\|\|b\|}.
-```
-
-报告采用度数，训练采用弧度平方。实现使用单位向量的 chord/atan2 计算角度，再构造范数等于角度的三维残差，避免精确匹配附近 `arccos` 的数值问题。RGB 可以包含线性 CCM 输出的负通道；零向量没有方向，接口拒绝其角度计算。
-
-令光源权重为 `alpha_j`，原始色块权重为 `beta_jc`：
+Let `α_j` be illuminant weight and `β_jc` raw patch weight:
 
 ```math
-w_{jc}=\alpha_j\frac{\beta_{jc}}{\sum_c\beta_{jc}},
-\qquad
+w_{jc}=\alpha_j\frac{\beta_{jc}}{\sum_c\beta_{jc}},\qquad
 s^2=\frac{\sum_{j,c}w_{jc}\|y_{1,c,j}\|^2}{\sum_{j,c}w_{jc}}.
 ```
 
-全部色块权重为零的光源被排除。默认光源与色块权重均为 1，因此每个光源贡献其色块平均误差。零权重样本不参与误差或目标能量计算；输入数组仍必须满足形状、有限值和正 G 的要求。
-
-联合目标：
-
 ```math
-L=
-\lambda_\theta\sum_{j,c}w_{jc}\theta(\hat y_{2,c,j},y_{1,c,j})^2
-+\lambda_{\rm rgb}\sum_{j,c}w_{jc}
-\frac{\|\hat y_{2,c,j}-y_{1,c,j}\|^2}{s^2}
-+\lambda_{\rm l2}\sum_{k=1}^{6}\|\Theta_{k,\mathrm{nonconstant}}\|^2.
+L=\lambda_\theta\sum_{j,c}w_{jc}\theta(\widehat y_2,y_1)^2
++\lambda_{\mathrm{RGB}}\sum_{j,c}w_{jc}\frac{\|\widehat y_2-y_1\|^2}{s^2}
++\lambda_{\mathrm{L2}}\sum_{k=1}^{6}\|\Theta_{k,\mathrm{nonconstant}}\|^2.
 ```
 
-默认 `angular_weight=1`、`rgb_weight=1`、`l2=1e-6`。全局目标能量 s 在训练开始时固定；每个色块单独除以自身颜色长度会改变误差权重，不能与这里的全局相对 RGB 项等同。统一放大光源权重还会改变数据项与 L2 的比例，应随数据权重一起选择正则参数。
+The global target energy `s²` is fixed at training start. It is not a per-patch relative normalization. Defaults are angular weight `1`, RGB weight `1`, and L2 `1e-6`; constant terms are unpenalized.
 
-纯角度对整体颜色向量尺度不敏感。G=1 的矩阵结构限制了映射尺度的自由度，但仍需要最终 RGB 幅度约束。
+Every illuminant contributes its weighted mean patch error. Zero-total patch-weight illuminants are excluded. Zero-weight samples contribute neither residual nor target energy, although arrays still require valid shapes, finite values, and positive G. Scaling illuminant weights changes the data/L2 balance.
 
-## 接口
+Training uses squared radians; reporting uses degrees. Unit-vector chord/atan2 residuals avoid the derivative singularity of arccos near an exact match. Signed linear RGB is supported. Zero vectors have no direction and are rejected. Pure angular loss does not constrain vector amplitude, so inspect RGB RMSE as well.
+
+## API
 
 ```python
-from awb_ccm_sync import refine_ccm_model
-
 result = refine_ccm_model(
     initial_model=ccm_model,
-    main_white_points=training_main_white_points,  # (n_illuminants, 2)
-    main_rgb=training_main_rgb,                    # (n_illuminants, n_patches, 3)
-    sub_rgb=training_sub_rgb,                      # 同光源、同色块、相同形状
+    main_white_points=train_main_white_points,  # (N, 2)
+    main_rgb=train_main_rgb,                    # (N, P, 3)
+    sub_rgb=train_sub_rgb,                      # paired by illuminant and patch
     awb_model=awb_model,
-    main_ccm=training_main_ccm,                    # (3,3) 或 (n_illuminants,3,3)
-    main_awb=training_main_awb,                    # 可省略；形状同 main_ccm
-    sample_weight=illuminant_weights,             # 可省略；(n_illuminants,)
-    patch_weight=patch_weights,                   # 可省略；(n_patches,) 或二维
+    main_ccm=train_main_ccm,                    # (3,3) or (N,3,3)
+    main_awb=train_main_awb,                    # optional
+    sample_weight=illuminant_weights,           # optional (N,)
+    patch_weight=patch_weights,                 # optional (P,) or (N,P)
     angular_weight=1.0,
     rgb_weight=1.0,
     l2=1e-6,
@@ -83,30 +68,23 @@ model_payload = ccm_model.to_dict()
 training_report = result.report.to_dict()
 ```
 
-六个初始化曲面必须具有相同阶数和输入范围，系数形状需与多项式基匹配。接口不改变阶数、训练范围或矩阵固定第二列 `[0,1,0]^T`。
+All six initial surfaces must share degree, bounds, and valid coefficient shapes. Refinement keeps the middle matrix column `[0,1,0]ᵀ`.
 
-训练报告包含有效光源/色块数量、损失权重、初始/最终训练目标、加权平均角度和加权相对 RGB RMSE、训练最终最大条件数、优化器 `nfev` 与停止原因。训练报告使用训练权重；仿真验证报告的色块指标采用原有等权汇总。
+## Safeguards and reporting
 
-超出 `cond_max` 或奇异的试探矩阵使用比初始残差更大的有限惩罚，让优化器缩小步长。初始化无效时抛出 `ValueError`；未收敛、最终结果无效或训练目标增加时抛出 `RuntimeError`。调用者保留初始化模型便于排查，不会得到一个看似成功的无效导出。
+Singular or over-threshold trial matrices receive a finite penalty larger than the initial residual. Invalid initialization raises `ValueError`; nonconvergence, invalid results, or increased training objective raise `RuntimeError`. Keep the initialization for diagnosis.
 
-条件数保护覆盖有效训练光源；验证光源、外推白点和硬件定点化仍应独立检查。运行时继续使用 `solve_ccm2` 的保护与 fallback。
+Reports include active sample counts, loss weights, initial/final objective and weighted metrics, condition number, optimizer evaluations, and stop reason. Training weights affect these metrics; benchmark reports pool evaluation patches equally.
 
-## 仿真与验证
+Training condition checks cover active training illuminants. Evaluation, extrapolation, fixed-point hardware, and application fallback remain separate checks.
 
-两条仿真通路默认采用 `hybrid`，同时报告原始系数最小二乘基线。`--ccm-loss` 支持：
-
-| 模式 | 行为 |
-| --- | --- |
-| `coefficient` | 仅局部矩阵与系数曲面最小二乘，保留原始通路。 |
-| `rgb` | 在最终输出层优化全局相对 RGB 平方误差。 |
-| `angular` | 在最终输出层优化弧度角度平方。 |
-| `hybrid` | 最终输出角度平方 + 全局相对 RGB 平方误差。 |
+## Reproduce the matrix loss comparison
 
 ```bash
-python3 scripts/run_spectral_simulation.py --ccm-loss hybrid --ccm-rgb-weight 1
-python3 scripts/run_simulation.py --ccm-loss coefficient
+awb-ccm-spectral --ccm-loss coefficient
+awb-ccm-spectral --ccm-loss angular
+awb-ccm-spectral --ccm-loss rgb
+awb-ccm-spectral --ccm-loss hybrid --ccm-rgb-weight 1
 ```
 
-公开光谱仿真的固定训练/验证拆分与结果见 [public_spectral_simulation.md](public_spectral_simulation.md)。默认联合损失改善全局平均角度和 RGB RMSE，个别光源仍可能退化。
-
-真实模组接入时，应使用对应训练光源的实际主摄 AWB/CCM，保留独立光源/采集批次测试集，并在训练集内部选择损失权重和正则参数。评估全局与逐光源 RGB/角度、灰块、肤色等关键色块、矩阵条件数、亮度/感知色差和切摄稳定性。仅使用 RGB 角度无法解决同白点异光谱，也不能替代真实曝光一致性和感知色差评估。
+These modes share model structure and data; they compare training objectives. The nonlinear extension has a separate [training guide](nonlinear_color_training.md). See [spectral evaluation](public_spectral_simulation.md) for held-out results and per-illuminant regressions.

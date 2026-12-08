@@ -2,6 +2,7 @@ import numpy as np
 import pytest
 
 from awb_ccm_sync import rgb_angular_error, white_point_angular_error
+from awb_ccm_sync.metrics import _angular_jacobian, _angular_residual
 
 
 def test_rgb_angles_have_correct_units_and_ignore_exposure_scale() -> None:
@@ -56,3 +57,43 @@ def test_white_point_angle_keeps_the_normalized_green_coordinate() -> None:
 def test_rgb_angles_reject_undefined_or_mismatched_vectors(predicted, target) -> None:
     with pytest.raises(ValueError):
         rgb_angular_error(predicted, target)
+    with pytest.raises(ValueError):
+        _angular_jacobian(predicted, target)
+
+
+@pytest.mark.parametrize("exposure", [1.0, 1e-200, 1e200])
+def test_angular_jacobian_matches_signed_rgb_finite_differences(exposure) -> None:
+    rng = np.random.default_rng(23)
+    predicted = rng.normal(size=(2, 7, 3))
+    target = rng.normal(size=predicted.shape)
+    step = 1e-6
+    numeric = np.empty((*predicted.shape, 3))
+    for channel in range(3):
+        offset = np.eye(3)[channel] * step
+        numeric[..., channel] = (
+            _angular_residual((predicted + offset) * exposure, target)
+            - _angular_residual((predicted - offset) * exposure, target)
+        ) / (2 * step)
+    np.testing.assert_allclose(
+        _angular_jacobian(predicted * exposure, target) * exposure,
+        numeric, atol=1e-8, rtol=1e-7,
+    )
+
+
+def test_angular_jacobian_at_matches_and_opposite_directions() -> None:
+    predicted = np.array([[1.0, 0, 0], [1.0, 1e-8, 0], [-1.0, 1e-6, 0]])
+    target = np.tile([1.0, 0, 0], (3, 1))
+    step = 1e-9
+    numeric = np.empty((3, 3, 3))
+    for channel in range(3):
+        offset = np.eye(3)[channel] * step
+        numeric[..., channel] = (
+            _angular_residual(predicted + offset, target)
+            - _angular_residual(predicted - offset, target)
+        ) / (2 * step)
+    np.testing.assert_allclose(_angular_jacobian(predicted, target), numeric, atol=3e-7)
+    # At the antipodal cusp, compare the documented symmetric subgradient.
+    np.testing.assert_allclose(
+        _angular_jacobian([-1.0, 0, 0], [1.0, 0, 0]),
+        np.diag([0.0, np.pi / 2, np.pi / 2]), atol=1e-12,
+    )

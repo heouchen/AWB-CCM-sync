@@ -1,103 +1,83 @@
-# 公开光谱数据仿真说明
+# Public spectral evaluation
 
-`scripts/run_spectral_simulation.py` 使用公开光谱数据构建虚拟主副摄采集链路，比手写 RGB 合成数据更接近真实物理过程。
+**English** | [简体中文](zh/public_spectral_simulation.md) · [Documentation](README.md)
 
-## 数据来源
+## Spectral inputs
 
-数据通过 `colour-science` Python 包读取，不在运行时下载网络文件。`colour-science` 是 BSD-3-Clause 许可的开源色彩科学库，包含常用色彩科学算法和数据集。
+The simulator uses spectra bundled with `colour-science`; no runtime dataset download is required.
 
-当前仿真使用：
+| Input | Source used by the implementation |
+| --- | --- |
+| Illuminant SPD | `colour.SDS_ILLUMINANTS` |
+| Reflectances | `colour.SDS_COLOURCHECKERS["BabelColor Average"]` |
+| Primary sensitivity | `Nikon 5100 (NPL)` |
+| Secondary sensitivity | `Sigma SDMerill (NPL)` |
+| Wavelength sampling | 400–700 nm, 10 nm steps |
 
-- 光源 SPD：`colour.SDS_ILLUMINANTS`，包括 CIE A/B/C/D/E、荧光灯 FL 系列、高压放电灯 HP 系列、典型 LED、ISO 7589 光源等。
-- 色卡反射率：`colour.SDS_COLOURCHECKERS["BabelColor Average"]`，对应 BabelColor ColorChecker 平均光谱数据。
-- 相机光谱响应：`colour.MSDS_CAMERA_SENSITIVITIES` 中的 `Nikon 5100 (NPL)` 和 `Sigma SDMerill (NPL)`，来源于 Darrodi、Finlayson、Goodman 和 Mackiewicz 的 NPL 相机光谱灵敏度参考数据。
+Camera sensitivities come from `colour.MSDS_CAMERA_SENSITIVITIES`. Spectra are aligned to the shared sampling grid, and small negative interpolation values are clipped to zero.
 
-代码统一使用 400-700 nm、10 nm 间隔，并对插值产生的极小负值做 0 裁剪。
+## Capture model
 
-## 虚拟采集模型
-
-对每个光源、色块、相机通道计算：
+For illuminant `l`, patch `c`, camera `i`, and channel `q`:
 
 ```math
-X_{i,c,l,q}
-=
-\sum_{\lambda}
-E_l(\lambda)
-\rho_c(\lambda)
-S_{i,q}(\lambda)
-\Delta\lambda
+X_{i,c,l,q}=\sum_\lambda E_l(\lambda)\rho_c(\lambda)S_{i,q}(\lambda)\Delta\lambda.
 ```
 
-其中：
+Each capture is exposure-normalized by the G channel of `neutral 8 (.23 D)`. Configurable independent Gaussian noise is added, with a positive lower bound. Training/evaluation then normalize each patch by its own G to measure chroma and final color alignment.
 
-- `E_l(lambda)`：光源 SPD。
-- `rho_c(lambda)`：ColorChecker 色块反射率。
-- `S_i,q(lambda)`：相机通道光谱响应。
-- `Delta lambda`：采样间隔。
+## Split
 
-每个光源和相机使用 `neutral 8 (.23 D)` 灰块的 G 通道做曝光归一化。这样 AWB/CCM 评估集中在色度一致性，而不是 AE 亮度尺度。
-
-## 训练与验证拆分
-
-默认保留 8 个 hold-out 光源验证：
+The fixed evaluation illuminants are:
 
 ```text
 D55, D75, FL4, FL10, LED-B2, LED-V1, HP3, ISO 7589 Photoflood
 ```
 
-`colour.SDS_ILLUMINANTS` 中其余 51 个光源用于训练 AWB sync 和 CCM sync。
+The remaining 51 bundled illuminants train the models under the recorded `colour-science 0.4.7` environment. Training and evaluation share 24 reflectances. Default seed is `13`, noise standard deviation `0.0005`, matrix/AWB degree `2`, and baseline L2 `1e-6`. Reports record library versions and explicit illuminant names.
 
-## 运行
-
-```bash
-python3 scripts/run_spectral_simulation.py
-```
-
-可调参数：
+## Commands
 
 ```bash
-python3 scripts/run_spectral_simulation.py --noise-std 0.0005 --l2 1e-6 --awb-degree 2 --ccm-degree 2
+# Matrix path, including coefficient baseline.
+awb-ccm-spectral --ccm-loss hybrid
+
+# Full comparison, including internally selected nonlinear surfaces.
+awb-ccm-compare --seed 13 --output reports/method_comparison.json
+
+# Synthetic recovery with known model structure.
+awb-ccm-synthetic
 ```
 
-默认 `--ccm-loss hybrid`：最小二乘初始化后，联合优化最终同步输出的弧度角度平方和全局相对 RGB 平方误差，权重均为 1。可对照：
+Repository equivalents are `scripts/run_spectral_simulation.py`, `scripts/compare_methods.py`, and `scripts/run_simulation.py`. Matrix modes are `coefficient`, `angular`, `rgb`, and `hybrid`; `--ccm-rgb-weight` controls the RGB term.
 
-```bash
-python3 scripts/run_spectral_simulation.py --ccm-loss coefficient
-python3 scripts/run_spectral_simulation.py --ccm-loss rgb
-python3 scripts/run_spectral_simulation.py --ccm-loss angular
-python3 scripts/run_spectral_simulation.py --ccm-loss hybrid --ccm-rgb-weight 1.0
-```
+## Metrics
 
-四种模式共享数据拆分、模型阶数和最小二乘初始化。后三种在最终输出层微调，`--ccm-rgb-weight` 调整 RGB 项权重。训练接口说明见 [angular_loss_training.md](angular_loss_training.md)。
+| Report fields | Definition |
+| --- | --- |
+| `awb_*_error` | Euclidean error in paired white-point ratios. |
+| `awb_*_angle_deg` | Angle of full `[r/g,1,b/g]` white-point vectors. |
+| `chroma_rmse_*` | RMSE after G normalization. |
+| `color_rmse_*`, `relative_rgb_rmse` | RGB RMSE divided by global target RMS. |
+| `color_angle_*`, `angle_*_deg` | Final signed linear RGB direction error in degrees. |
+| `max_condition_number` | Matrix path's maximum evaluated condition number. |
+| `per_illuminant`, `per_patch_*` | Light/patch breakdown when provided by the entrypoint. |
 
-输出指标包括：
+Cross-method angles are pooled equally over 192 evaluation patches; P95 is computed over all errors, not averaged from per-light P95 values. Zero vectors have undefined direction and are rejected.
 
-- `awb_naive_mean_error`：直接把主摄白点当副摄白点的平均误差。
-- `awb_sync_mean_error` / `awb_sync_p95_error`：AWB sync 在 hold-out 光源上的白点误差。
-- `chroma_rmse_*`：G 归一化色度 RMSE。
-- `color_rmse_*`：在 G 归一化输入上通过 AWB/CCM 后的相对 RGB RMSE。
-- `max_condition_number`：验证集中 `M * AWB2` 的最大条件数。
-- `awb_sync_mean_angle_deg` / `awb_sync_p95_angle_deg`：完整 `[r/g,1,b/g]` 白点向量的角度误差。
-- `color_angle_mean_deg_synced` / `color_angle_p95_deg_synced` / `color_angle_max_deg_synced`：同步后最终线性 RGB 的夹角误差。
-- `color_rmse_coefficient` / `color_angle_*_coefficient`：本次训练的原始系数最小二乘模型在同一验证集上的结果。
-- `ccm_loss` / `ccm_refinement`：训练模式和微调报告，后者仅使用训练集；系数模式为 `null`。
-- `per_illuminant`：逐光源基线与微调 RGB/角度误差、灰块角度；`per_patch_angle_mean_deg_synced`：逐色块平均角度。
+Matrix loss results at seed 13:
 
-默认参数、seed=13 的验证结果（2026-12-06，colour-science 0.4.7）：
-
-| 方案 | 平均角度 ° | 角度 P95 ° | 相对 RGB RMSE |
+| Objective | Mean angle | P95 angle | Relative RGB RMSE |
 | --- | ---: | ---: | ---: |
-| 系数最小二乘 | 7.0811 | 21.1393 | 0.17780 |
-| 最终输出纯角度 | 4.3672 | 9.2341 | 0.21835 |
-| 最终输出 RGB | 5.5184 | 13.0806 | 0.15592 |
-| 最终输出角度 + RGB | 5.0133 | 10.6219 | 0.16323 |
+| Coefficient least squares | 7.0811° | 21.1393° | 0.17780 |
+| Angular | 4.3672° | 9.2341° | 0.21835 |
+| RGB | 5.5184° | 13.0807° | 0.15592 |
+| Hybrid | 5.0133° | 10.6219° | 0.16323 |
 
-联合损失兼顾角度与 RGB，纯角度方案的 RGB 幅度误差会增大。默认联合方案的 FL10 RGB RMSE 从 0.13619 升到 0.16470，因此逐光源报告必须和全局均值一起检查。真实项目应在训练集内部按光源/采集批次分组选择权重，最后评估独立测试集。
+Hybrid reduces overall error but regresses FL10 RGB RMSE from `0.13619` to `0.16470`. The nonlinear method reaches mean `2.5096°`, P95 `6.3343°`, and relative RGB RMSE `0.08575`; see the [full comparison](method_comparison.md).
 
-## 当前限制
+## Evaluation scope
 
-- 数据来自公开光谱表，不是目标手机模组实测数据。
-- 只模拟理想兰伯特反射，没有镜头 shading、flare、IR 泄漏、传感器串扰、噪声模型、压缩或 ISP 非线性。
-- 当前只使用两台公开 DSLR 相机响应模拟主副摄差异，不能代表具体手机摄像头。
-- 只验证色卡和灰块，不覆盖真实场景的空间结构、混合光、局部光照和切摄时序。
-- 角度按线性输出计算，允许 CCM 后的负通道，不包含色域裁剪或 tone mapping；RGB 夹角不等于感知色差。
+This is diffuse-reflectance spectral simulation using two public camera sensitivities. It does not model a target phone module, lens shading, flare, IR leakage, spatial mixed light, capture timing, quantization, gamut clipping, or tone mapping. Gaussian noise is a perturbation, not a calibrated sensor noise model.
+
+The current comparison measures held-out illumination on familiar materials. The retained evaluation split has been inspected during development; a deployment claim needs fresh target-module data and independently reserved materials/capture batches. RGB angle is not perceptual ΔE and does not evaluate brightness or temporal switching stability.

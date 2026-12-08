@@ -1,0 +1,67 @@
+{
+  "protocol": {
+    "seed": 13,
+    "repeats": 3,
+    "pixels": 921600,
+    "inference_dtype": "float64",
+    "inference_layout": "C contiguous",
+    "inference_input": "Repeated patches from the first validation illuminant.",
+    "platform": "macOS-27.2.1-arm64-arm-64bit",
+    "python_version": "3.12.16",
+    "numpy_version": "2.5.5",
+    "scipy_version": "1.18.1",
+    "timing": "Full training including cross-validation; alternating execution order; no warm-up.",
+    "memory": "tracemalloc peak for inference output and temporaries; input excluded; not process RSS.",
+    "scope": "Local measurements, dependent on hardware, libraries and load."
+  },
+  "training": {
+    "finite_difference_seconds": [
+      18.609013499997673,
+      18.60000887500064,
+      18.577405624993844
+    ],
+    "analytic_seconds": [
+      12.441659541997069,
+      12.524121792004735,
+      12.41412354199565
+    ],
+    "finite_difference_median_seconds": 18.60000887500064,
+    "analytic_median_seconds": 12.441659541997069,
+    "time_reduction_fraction": 0.3310938921798422,
+    "final_refit_residual_calls": {
+      "finite_difference": 1998,
+      "analytic": 18
+    }
+  },
+  "validation": {
+    "finite_difference": {
+      "mean_angle_deg": 2.5096218116669387,
+      "p95_angle_deg": 6.3342927046374395,
+      "relative_rgb_rmse": 0.08575181787059102
+    },
+    "analytic": {
+      "mean_angle_deg": 2.5096167696773377,
+      "p95_angle_deg": 6.334286175353796,
+      "relative_rgb_rmse": 0.08575179806760054
+    },
+    "absolute_difference": {
+      "mean_angle_deg": 5.0419896009401555e-06,
+      "p95_angle_deg": 6.529283643530448e-06,
+      "relative_rgb_rmse": 1.9802990483541727e-08
+    }
+  },
+  "inference": {
+    "single_batch": {
+      "median_seconds": 0.16642387500178302,
+      "peak_tracked_bytes": 361275392,
+      "chunk_size": 921600
+    },
+    "chunked": {
+      "median_seconds": 0.09953420899546472,
+      "peak_tracked_bytes": 58302896,
+      "chunk_size": 65536
+    },
+    "max_absolute_difference": 0.0,
+    "peak_reduction_fraction": 0.838619243682116
+  }
+}

@@ -15,12 +15,20 @@ from .polynomial import Polynomial2D, polynomial_terms
 from .simulation import SimulationReport, run_synthetic_simulation
 from .spectral_simulation import SpectralSimulationReport, run_spectral_simulation
 from .training import CCMRefinementReport, CCMRefinementResult, refine_ccm_model
+from .color_surfaces import (
+    ColorSurfaceTrainingResult,
+    ConditionalColorSyncModel,
+    sync_color_runtime,
+    train_color_surfaces,
+)
 
 __all__ = [
     "AWBSyncModel",
     "CCMSyncModel",
     "CCMRefinementReport",
     "CCMRefinementResult",
+    "ColorSurfaceTrainingResult",
+    "ConditionalColorSyncModel",
     "Polynomial2D",
     "SyncResult",
     "awb_matrix_from_white_point",
@@ -35,5 +43,7 @@ __all__ = [
     "SimulationReport",
     "SpectralSimulationReport",
     "sync_runtime",
+    "sync_color_runtime",
+    "train_color_surfaces",
     "white_point_angular_error",
 ]
